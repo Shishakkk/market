@@ -1,0 +1,21 @@
+{
+  "name": "krasnoyarsk-tehnika",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Красноярск Техника — интернет-магазин электроники: React-витрина, Angular-админка, Express API с RBAC и аудитом.",
+  "scripts": {
+    "dev": "node tools/run.mjs dev",
+    "build": "node tools/run.mjs build",
+    "start": "node tools/run.mjs start",
+    "preview": "node tools/run.mjs build && node tools/run.mjs start",
+    "test": "node tools/run.mjs test",
+    "seed": "node tools/run.mjs seed"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.65.1"
+  },
+  "packageManager": "pnpm@11.28.5",
+  "engines": {
+    "node": ">=20.19"
+  }
+}

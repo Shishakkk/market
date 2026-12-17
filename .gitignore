@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.angular/
+server/data/*.json
+server/data/.secret
+*.log
+.DS_Store
+screenshots/
