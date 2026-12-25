@@ -1,25 +1,13 @@
-/**
- * Геокодирование адресов через OpenStreetMap Nominatim.
- *
- * Демо-проекту нельзя зависеть от внешнего сервиса, поэтому схема такая:
- * 1) известные улицы из delivery.js разрешаются мгновенно и без сети;
- * 2) остальные адреса отправляются в Nominatim с таймаутом и кэшем;
- * 3) при любой ошибке сети используется предсказуемый fallback рядом с центром города.
- *
- * Публичный Nominatim ограничен: не чаще одного запроса в секунду и обязательный
- * User-Agent. Мы соблюдаем оба правила. В production лучше подключить платный
- * геокодер с SLA (Яндекс.Карты, DaData, 2GIS).
- */
-
-import { getCity, haversineKm, resolveLocation } from './delivery.js';
+import { getCity, haversineKm, resolveLocation } from '../delivery.js';
 
 const NOMINATIM_URL =
   process.env.NOMINATIM_URL || 'https://nominatim.openstreetmap.org/search';
 const USER_AGENT =
   process.env.NOMINATIM_USER_AGENT ||
-  'krastech-demo/1.0 (educational demo project; geocoding via OpenStreetMap)';
+  'krastech-demo/2.0 (college demo exam project; geocoding via OpenStreetMap)';
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const REQUEST_INTERVAL_MS = 1100;
+const MAX_CACHE_ENTRIES = 500;
 const cache = new Map();
 let lastRequestAt = 0;
 
@@ -56,14 +44,10 @@ async function requestNominatim(query) {
   }
 }
 
-/**
- * Асинхронный resolve адреса. Возвращает объект того же формата, что resolveLocation.
- */
 export async function geocodeAddress(cityName, address) {
   const city = getCity(cityName);
   const base = resolveLocation(cityName, address);
   if (!city || !String(address || '').trim()) return base;
-  // Улицы из демо-карты уже имеют реальные координаты — сеть не нужна.
   if (base.precision === 'street') return base;
 
   const key = `${city.name}|${String(address).trim().toLowerCase()}`;
@@ -74,7 +58,6 @@ export async function geocodeAddress(cityName, address) {
     const hit = await requestNominatim(`${String(address).trim()}, ${city.name}, Россия`);
     const lat = Number(hit?.lat);
     const lng = Number(hit?.lon);
-    // Не доверяем результату, который оказался в другом регионе.
     if (
       hit &&
       Number.isFinite(lat) &&
@@ -89,14 +72,14 @@ export async function geocodeAddress(cityName, address) {
         precision: 'geocoded',
         label: hit.display_name || String(address).trim()
       };
+      if (cache.size >= MAX_CACHE_ENTRIES) cache.delete(cache.keys().next().value);
       cache.set(key, { at: Date.now(), value });
       return value;
     }
   } catch {
-    // Сеть недоступна или сервис ответил ошибкой — остаёмся на локальном fallback.
+    // Fallback to deterministic city-based location if offline
   }
 
-  cache.set(key, { at: Date.now(), value: base });
   return base;
 }
 

@@ -3,6 +3,9 @@ dist/
 .angular/
 server/data/*.json
 server/data/.secret
+.env
+.env.*
+!.env.example
 *.log
 .DS_Store
 screenshots/
