@@ -1,0 +1,52 @@
+services:
+  mssql:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    container_name: krastech-mssql
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: "Developer"
+      MSSQL_SA_PASSWORD: "${DB_PASSWORD:-KrasTech!Strong2026}"
+      MSSQL_COLLATION: "Cyrillic_General_CI_AS"
+    ports:
+      - "${DB_PORT:-1433}:1433"
+    volumes:
+      - mssql_data:/var/opt/mssql
+      - ./server/db:/scripts:ro
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -C -Q \"SELECT 1\" || exit 1"
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  api:
+    build:
+      context: .
+      dockerfile: server/Dockerfile
+    container_name: krastech-api
+    depends_on:
+      mssql:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 4000
+      AUTO_MIGRATE: "true"
+      DB_SERVER: mssql
+      DB_PORT: 1433
+      DB_NAME: "${DB_NAME:-KrasTechMarket}"
+      DB_USER: sa
+      DB_PASSWORD: "${DB_PASSWORD:-KrasTech!Strong2026}"
+      DB_ENCRYPT: "false"
+      DB_TRUST_CERT: "true"
+      AUTH_SECRET: "${AUTH_SECRET:-krastech-demo-exam-secret-key-change-in-production-2026}"
+      SHOW_DEMO_CREDENTIALS: "false"
+    ports:
+      - "${PORT:-4000}:4000"
+
+volumes:
+  mssql_data:

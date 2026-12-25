@@ -1,15 +1,18 @@
 {
   "name": "krasnoyarsk-tehnika",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "Красноярск Техника — интернет-магазин электроники: React-витрина, Angular-админка, Express API с RBAC и аудитом.",
+  "description": "Красноярск Техника — интернет-магазин электроники: React-витрина, Angular-админка, Express 5 API и MS SQL Server (T-SQL).",
   "scripts": {
     "dev": "node tools/run.mjs dev",
     "build": "node tools/run.mjs build",
     "start": "node tools/run.mjs start",
     "preview": "node tools/run.mjs build && node tools/run.mjs start",
-    "test": "node tools/run.mjs test",
-    "seed": "node tools/run.mjs seed"
+    "migrate": "node server/src/db/migrator.js",
+    "seed": "node server/src/db/seed.js",
+    "seed:reset": "node server/src/db/seed.js --reset",
+    "test": "node --test server/test/api.test.js server/test/unit.test.js",
+    "test:mssql": "node --test server/test/mssql.integration.test.js"
   },
   "devDependencies": {
     "playwright-core": "^1.65.1"

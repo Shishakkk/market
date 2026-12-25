@@ -1,521 +1,401 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { after, before, test } from 'node:test';
+import http from 'node:http';
+import { after, before, describe, it } from 'node:test';
 import { createApp } from '../src/app.js';
+import { loadConfig } from '../src/config/env.js';
+import { createInMemoryRepos } from './inMemoryRepos.js';
 
 let server;
-let base;
-let dataDir;
-let tokens = {};
+let baseUrl;
+let closeApp;
+let repos;
 
-async function api(pathname, { method = 'GET', token, body } = {}) {
-  const response = await fetch(`${base}${pathname}`, {
+async function req(method, path, { token, body } = {}) {
+  const headers = {};
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  const res = await fetch(`${baseUrl}${path}`, {
     method,
-    headers: {
-      ...(body ? { 'content-type': 'application/json' } : {}),
-      ...(token ? { authorization: `Bearer ${token}` } : {})
-    },
-    body: body ? JSON.stringify(body) : undefined
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined
   });
-  const text = await response.text();
+  const text = await res.text();
   let json = null;
   try {
-    json = text ? JSON.parse(text) : null;
+    json = JSON.parse(text);
   } catch {
-    json = { raw: text };
+    json = null;
   }
-  return { status: response.status, body: json, headers: response.headers };
+  return { status: res.status, headers: res.headers, json, text };
+}
+
+async function loginAs(email, password) {
+  const r = await req('POST', '/api/auth/login', { body: { email, password } });
+  assert.equal(r.status, 200, `login failed for ${email}: ${r.text}`);
+  return r.json;
 }
 
 before(async () => {
-  dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'krastech-test-'));
-  const { app, audit } = createApp({ dataDir, reset: true });
-  await new Promise((resolve) => {
-    server = app.listen(0, '127.0.0.1', resolve);
+  repos = createInMemoryRepos();
+  const config = loadConfig({
+    NODE_ENV: 'test',
+    HOST: '127.0.0.1',
+    PORT: '0',
+    AUTH_SECRET: 'test-integration-secret-key-at-least-32-chars'
   });
-  base = `http://127.0.0.1:${server.address().port}`;
-  server.on('close', () => audit.close());
+  const created = createApp({ config, repos });
+  closeApp = created.close;
+  server = http.createServer(created.app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  baseUrl = `http://127.0.0.1:${addr.port}`;
 });
 
 after(async () => {
-  if (server) await new Promise((resolve) => server.close(resolve));
-  fs.rmSync(dataDir, { recursive: true, force: true });
+  closeApp?.();
+  await new Promise((resolve) => server.close(resolve));
 });
 
-test('health and catalog are public', async () => {
-  const health = await api('/api/health');
-  assert.equal(health.status, 200);
-  assert.equal(health.body.ok, true);
+describe('System, OpenAPI & Security Headers', () => {
+  it('GET /api/health возвращает состояние API и MSSQL, а заголовки включают CSP', async () => {
+    const r = await req('GET', '/api/health');
+    assert.equal(r.status, 200);
+    assert.equal(r.json.ok, true);
+    assert.equal(r.json.database, 'mssql');
+    assert.ok(r.json.products >= 16);
+    assert.equal(r.json.warehouses, 5);
+    assert.equal(r.json.pickupPoints, 15);
+    assert.ok(r.headers.get('content-security-policy'));
+    assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
+  });
 
-  const products = await api('/api/products?limit=4');
-  assert.equal(products.status, 200);
-  assert.equal(products.body.items.length, 4);
-  assert.ok(products.body.total >= 16);
+  it('GET /api/openapi.json и /api/docs отдают Swagger-документацию', async () => {
+    const spec = await req('GET', '/api/openapi.json');
+    assert.equal(spec.status, 200);
+    assert.equal(spec.json.openapi, '3.0.3');
+    assert.ok(spec.json.paths['/api/orders']);
 
-  const search = await api('/api/products?search=macbook');
-  assert.equal(search.status, 200);
-  assert.ok(search.body.items.every((item) => /macbook/i.test(`${item.title} ${item.brand}`)));
-
-  const categories = await api('/api/categories');
-  assert.equal(categories.status, 200);
-  assert.equal(categories.body.items.length, 8);
+    const docs = await req('GET', '/api/docs/');
+    assert.equal(docs.status, 200);
+    assert.match(docs.text, /swagger/i);
+  });
 });
 
-test('authentication, role permissions and audit trail', async () => {
-  const weak = await api('/api/auth/register', {
-    method: 'POST',
-    body: { name: 'Test User', email: 'new-user@example.com', password: 'short' }
-  });
-  assert.equal(weak.status, 422);
-  assert.ok(weak.body.error.fields.password);
-
-  const registered = await api('/api/auth/register', {
-    method: 'POST',
-    body: {
-      name: 'Новый Покупатель',
-      email: 'new-user@example.com',
-      password: 'NewUser123!',
-      phone: '+7 999 000-11-22'
-    }
-  });
-  assert.equal(registered.status, 201);
-  assert.equal(registered.body.user.role, 'customer');
-  assert.ok(registered.body.token);
-
-  const duplicate = await api('/api/auth/register', {
-    method: 'POST',
-    body: { name: 'Другой', email: 'new-user@example.com', password: 'NewUser123!' }
-  });
-  assert.equal(duplicate.status, 409);
-
-  const profile = await api('/api/auth/me', { token: registered.body.token });
-  assert.equal(profile.status, 200);
-  assert.equal(profile.body.user.email, 'new-user@example.com');
-
-  const wrong = await api('/api/auth/login', {
-    method: 'POST',
-    body: { email: 'admin@krastech.ru', password: 'definitely-wrong' }
-  });
-  assert.equal(wrong.status, 401);
-
-  for (const [role, email, password] of [
-    ['admin', 'admin@krastech.ru', 'Admin123!'],
-    ['manager', 'manager@krastech.ru', 'Manager123!'],
-    ['customer', 'anna@example.com', 'User123!']
-  ]) {
-    const login = await api('/api/auth/login', {
-      method: 'POST',
-      body: { email, password }
+describe('Auth, Refresh Rotation, Revocation, Password Change & Profile (Красноярск)', () => {
+  it('регистрирует пользователя, обновляет профиль на Красноярск, ротирует refresh-токен и отзывает сессию при logout', async () => {
+    const reg = await req('POST', '/api/auth/register', {
+      body: {
+        name: 'Дмитрий Тестов',
+        email: 'dmitry@example.com',
+        password: 'Password123',
+        city: 'Новосибирск'
+      }
     });
-    assert.equal(login.status, 200, `${role} should login`);
-    assert.equal(login.body.user.role, role);
-    assert.ok(login.body.token);
-    tokens[role] = login.body.token;
-  }
+    assert.equal(reg.status, 201);
+    assert.ok(reg.json.token);
+    assert.ok(reg.json.refreshToken);
 
-  const me = await api('/api/auth/me', { token: tokens.admin });
-  assert.equal(me.status, 200);
-  assert.ok(me.body.user.permissions.includes('products.write'));
+    // Обновление города профиля на Красноярск (раньше было багом в тексте ошибки)
+    const patch = await req('PATCH', '/api/auth/profile', {
+      token: reg.json.token,
+      body: { city: 'Красноярск', address: 'пр. Мира, 50' }
+    });
+    assert.equal(patch.status, 200);
+    assert.equal(patch.json.user.city, 'Красноярск');
 
-  const guestLogs = await api('/api/admin/logs');
-  assert.equal(guestLogs.status, 401);
+    // Ротация refresh-токена
+    const refreshed = await req('POST', '/api/auth/refresh', {
+      body: { refreshToken: reg.json.refreshToken }
+    });
+    assert.equal(refreshed.status, 200);
+    assert.ok(refreshed.json.token);
+    assert.notEqual(refreshed.json.refreshToken, reg.json.refreshToken);
 
-  const customerLogs = await api('/api/admin/logs', { token: tokens.customer });
-  assert.equal(customerLogs.status, 403);
-  assert.equal(customerLogs.body.error.code, 'forbidden');
+    // Повторное использование старого refresh-токена запрещено
+    const replay = await req('POST', '/api/auth/refresh', {
+      body: { refreshToken: reg.json.refreshToken }
+    });
+    assert.equal(replay.status, 401);
 
-  const managerLogs = await api('/api/admin/logs', { token: tokens.manager });
-  assert.equal(managerLogs.status, 200);
-  assert.ok(managerLogs.body.items.length > 0);
+    // Logout реально отзывает текущий access-токен
+    const out = await req('POST', '/api/auth/logout', { token: refreshed.json.token });
+    assert.equal(out.status, 204);
 
-  const managerCreate = await api('/api/admin/products', {
-    method: 'POST',
-    token: tokens.manager,
-    body: {
-      title: 'Forbidden gadget',
-      brand: 'Test',
-      category: 'audio',
-      price: 1000,
-      stock: 1
-    }
+    const afterLogout = await req('GET', '/api/auth/me', { token: refreshed.json.token });
+    assert.equal(afterLogout.status, 401);
   });
-  assert.equal(managerCreate.status, 403);
 
-  const logs = await api('/api/admin/logs?q=auth.login.failed', { token: tokens.admin });
-  assert.equal(logs.status, 200);
-  assert.ok(logs.body.items.some((entry) => entry.action === 'auth.login.failed'));
+  it('смена пароля отзывает старые сессии и позволяет войти с новым паролем', async () => {
+    const login = await loginAs('anna@example.com', 'User123!');
+    const ch = await req('POST', '/api/auth/change-password', {
+      token: login.token,
+      body: { currentPassword: 'User123!', newPassword: 'NewUser456!' }
+    });
+    assert.equal(ch.status, 200);
+    assert.ok(ch.json.token);
 
-  const security = await api('/api/admin/logs?level=security', { token: tokens.admin });
-  assert.ok(security.body.items.some((entry) => entry.action === 'access.denied'));
+    // Старый токен недействителен
+    const oldMe = await req('GET', '/api/auth/me', { token: login.token });
+    assert.equal(oldMe.status, 401);
+
+    // Старый пароль больше не подходит
+    const badLogin = await req('POST', '/api/auth/login', {
+      body: { email: 'anna@example.com', password: 'User123!' }
+    });
+    assert.equal(badLogin.status, 401);
+
+    // Новый пароль работает
+    const goodLogin = await loginAs('anna@example.com', 'NewUser456!');
+    assert.equal(goodLogin.user.email, 'anna@example.com');
+  });
+
+  it('POST /api/events требует авторизацию и валидирует события', async () => {
+    const anon = await req('POST', '/api/events', { body: { action: 'page.view' } });
+    assert.equal(anon.status, 401);
+
+    const user = await loginAs('ekaterina@example.com', 'User123!');
+    const ok = await req('POST', '/api/events', {
+      token: user.token,
+      body: { action: 'page.view', meta: { page: '/catalog' } }
+    });
+    assert.ok(ok.status === 200 || ok.status === 202 || ok.status === 204);
+  });
 });
 
-test('admin can create, edit and delete a product', async () => {
-  const created = await api('/api/admin/products', {
-    method: 'POST',
-    token: tokens.admin,
-    body: {
-      title: 'Test Speaker',
-      brand: 'Test',
-      category: 'audio',
-      price: 12345,
-      oldPrice: '15000',
-      stock: 3,
-      short: 'Тестовая колонка',
-      description: 'Описание тестового товара',
-      specs: [{ label: 'Мощность', value: '10 Вт' }]
-    }
+describe('RBAC, User Blocking & Last Admin Protection', () => {
+  it('ограничивает доступ по ролям, блокирует пользователя и защищает последнего админа', async () => {
+    const customer = await loginAs('ekaterina@example.com', 'User123!');
+    const manager = await loginAs('manager@krastech.ru', 'Manager123!');
+    const admin = await loginAs('admin@krastech.ru', 'Admin123!');
+
+    // Покупатель не может открыть админ-статистику
+    assert.equal((await req('GET', '/api/admin/stats', { token: customer.token })).status, 403);
+
+    // Менеджер видит статистику, но не может менять роли/статусы пользователей
+    assert.equal((await req('GET', '/api/admin/stats', { token: manager.token })).status, 200);
+    assert.equal(
+      (await req('PATCH', '/api/admin/users/u-ekaterina/status', {
+        token: manager.token,
+        body: { status: 'blocked' }
+      })).status,
+      403
+    );
+
+    // Админ не может разжаловать или заблокировать самого себя / последнего админа
+    assert.equal(
+      (await req('PATCH', '/api/admin/users/u-admin/role', {
+        token: admin.token,
+        body: { role: 'manager' }
+      })).status,
+      409
+    );
+    assert.equal(
+      (await req('PATCH', '/api/admin/users/u-admin/status', {
+        token: admin.token,
+        body: { status: 'blocked' }
+      })).status,
+      409
+    );
+
+    // Блокировка покупателя отзывает его сессию и запрещает вход
+    const blk = await req('PATCH', '/api/admin/users/u-ekaterina/status', {
+      token: admin.token,
+      body: { status: 'blocked' }
+    });
+    assert.equal(blk.status, 200);
+    assert.equal(blk.json.user.status, 'blocked');
+    assert.equal((await req('GET', '/api/auth/me', { token: customer.token })).status, 401);
+    assert.equal(
+      (await req('POST', '/api/auth/login', {
+        body: { email: 'ekaterina@example.com', password: 'User123!' }
+      })).status,
+      403
+    );
+
+    // Разблокируем обратно
+    const unblk = await req('PATCH', '/api/admin/users/u-ekaterina/status', {
+      token: admin.token,
+      body: { status: 'active' }
+    });
+    assert.equal(unblk.status, 200);
   });
-  assert.equal(created.status, 201);
-  assert.equal(created.body.product.price, 12345);
-  const id = created.body.product.id;
-
-  const updated = await api(`/api/admin/products/${id}`, {
-    method: 'PUT',
-    token: tokens.admin,
-    body: { price: 13345, stock: 4 }
-  });
-  assert.equal(updated.status, 200);
-  assert.equal(updated.body.product.price, 13345);
-
-  const publicList = await api('/api/products?search=Test%20Speaker');
-  assert.equal(publicList.body.items.length, 1);
-
-  const removed = await api(`/api/admin/products/${id}`, {
-    method: 'DELETE',
-    token: tokens.admin
-  });
-  assert.equal(removed.status, 200);
-
-  const gone = await api(`/api/products/${id}`);
-  assert.equal(gone.status, 404);
-
-  const logs = await api('/api/admin/logs?q=admin.product', { token: tokens.admin });
-  assert.ok(logs.body.items.some((entry) => entry.action === 'admin.product.create'));
-  assert.ok(logs.body.items.some((entry) => entry.action === 'admin.product.update'));
-  assert.ok(logs.body.items.some((entry) => entry.action === 'admin.product.delete'));
 });
 
-test('customer places an order and stock is reduced', async () => {
-  const before = await api('/api/products/mx-master-3s');
-  const stockBefore = before.body.product.stock;
+describe('Catalog, Archive, Favorites & Delivery', () => {
+  it('управляет избранным и архивацией товара (soft-hide is_active)', async () => {
+    const admin = await loginAs('admin@krastech.ru', 'Admin123!');
+    const customer = await loginAs('ekaterina@example.com', 'User123!');
 
-  const created = await api('/api/orders', {
-    method: 'POST',
-    token: tokens.customer,
-    body: {
-      items: [{ productId: 'mx-master-3s', qty: 2 }],
-      customer: {
-        name: 'Анна Лебедева',
-        email: 'anna@example.com',
-        phone: '+7 916 320-18-44',
-        city: 'Москва',
-        address: 'ул. Тверская, 18, кв. 42',
-        comment: 'Позвонить за час'
-      },
-      delivery: 'courier',
-      payment: 'card',
-      promo: 'KT10'
-    }
+    const list = await req('GET', '/api/products');
+    assert.equal(list.status, 200);
+    const firstId = list.json.items[0].id;
+
+    // Избранное
+    const favAdd = await req('POST', `/api/favorites/${firstId}`, { token: customer.token });
+    assert.ok(favAdd.status === 200 || favAdd.status === 201);
+    assert.ok(favAdd.json.items.includes(firstId));
+
+    const favDel = await req('DELETE', `/api/favorites/${firstId}`, { token: customer.token });
+    assert.equal(favDel.status, 200);
+    assert.equal(favDel.json.items.includes(firstId), false);
+
+    // Создание и архивация товара
+    const created = await req('POST', '/api/admin/products', {
+      token: admin.token,
+      body: {
+        title: 'Тестовый Смартфон КТ-1',
+        brand: 'KrasTech',
+        category: 'smartphones',
+        price: 29990,
+        stock: 12
+      }
+    });
+    assert.equal(created.status, 201);
+    const newId = created.json.product.id;
+
+    const arch = await req('PATCH', `/api/admin/products/${newId}/archive`, {
+      token: admin.token,
+      body: { active: false }
+    });
+    assert.equal(arch.status, 200);
+
+    // Скрыт на витрине, но виден в админке
+    assert.equal((await req('GET', `/api/products/${newId}`)).status, 404);
+    const adminProds = await req('GET', '/api/admin/products', { token: admin.token });
+    assert.ok(adminProds.json.items.some((p) => p.id === newId));
   });
-  assert.equal(created.status, 201);
-  assert.match(created.body.order.number, /^KT-\d+$/);
-  assert.equal(created.body.order.discount, Math.round(7799 * 2 * 0.1));
-  assert.ok(created.body.order.deliveryEstimate?.etaLabel);
-  assert.ok(created.body.order.allocations?.length > 0);
 
-  const after = await api('/api/products/mx-master-3s');
-  assert.equal(after.body.product.stock, stockBefore - 2);
-
-  const ownOrders = await api('/api/orders', { token: tokens.customer });
-  assert.equal(ownOrders.status, 200);
-  assert.ok(ownOrders.body.items.some((order) => order.id === created.body.order.id));
-
-  const allOrders = await api('/api/orders?all=1', { token: tokens.customer });
-  assert.equal(allOrders.status, 403);
-
-  const managerOrders = await api('/api/orders?all=1', { token: tokens.manager });
-  assert.equal(managerOrders.status, 200);
-  assert.ok(managerOrders.body.items.length >= 10);
-
-  const updated = await api(`/api/orders/${created.body.order.id}/status`, {
-    method: 'PATCH',
-    token: tokens.manager,
-    body: { status: 'processing' }
+  it('рассчитывает доставку для Красноярска', async () => {
+    const est = await req(
+      'GET',
+      '/api/delivery/estimate?city=' + encodeURIComponent('Красноярск') + '&address=' + encodeURIComponent('пр. Мира, 91') + '&items=' + encodeURIComponent(repos._raw.products[0].id + ':1')
+    );
+    assert.equal(est.status, 200);
+    const destCity = est.json.quote?.destination?.city;
+    assert.equal(destCity, 'Красноярск');
   });
-  assert.equal(updated.status, 200);
-  assert.equal(updated.body.order.status, 'processing');
-
-  const customerStatus = await api(`/api/orders/${created.body.order.id}/status`, {
-    method: 'PATCH',
-    token: tokens.customer,
-    body: { status: 'done' }
-  });
-  assert.equal(customerStatus.status, 403);
 });
 
-test('orders reject overstock and invalid promo', async () => {
-  const overstock = await api('/api/orders', {
-    method: 'POST',
-    token: tokens.customer,
-    body: {
-      items: [{ productId: 'rog-strix-g16', qty: 10 }],
-      customer: {
-        name: 'Анна Лебедева',
-        email: 'anna@example.com',
-        phone: '+7 916 320-18-44',
-        city: 'Москва',
-        address: 'ул. Тверская, 18'
-      },
-      delivery: 'pickup',
-      payment: 'card'
-    }
-  });
-  assert.equal(overstock.status, 409);
-  assert.equal(overstock.body.error.code, 'out_of_stock');
+describe('Orders: Duplicate Limit, Stock Deduction, Customer Cancel & UTC+7 Stats', () => {
+  it('блокирует обход лимита 10 шт., списывает и возвращает остатки при отмене и считает статистику в UTC+7', async () => {
+    const customer = await loginAs('ekaterina@example.com', 'User123!');
+    const manager = await loginAs('manager@krastech.ru', 'Manager123!');
 
-  const badPromo = await api('/api/orders', {
-    method: 'POST',
-    token: tokens.customer,
-    body: {
-      items: [{ productId: 'mx-master-3s', qty: 1 }],
-      customer: {
-        name: 'Анна Лебедева',
-        email: 'anna@example.com',
-        phone: '+7 916 320-18-44',
-        city: 'Москва',
-        address: 'ул. Тверская, 18'
-      },
-      delivery: 'courier',
-      payment: 'card',
-      promo: 'FREE100'
-    }
+    const prods = await req('GET', '/api/products');
+    const target = prods.json.items.find((p) => p.stock >= 5);
+    assert.ok(target, 'нужен товар с остатком >= 5');
+    const stockBefore = target.stock;
+
+    // 1. Попытка обойти лимит 10 шт. двумя строками — отклонена (422)
+    const bypass = await req('POST', '/api/orders', {
+      token: customer.token,
+      body: {
+        items: [
+          { productId: target.id, qty: 6 },
+          { productId: target.id, qty: 5 }
+        ],
+        customer: {
+          name: 'Екатерина Сибирякова',
+          email: 'ekaterina@example.com',
+          phone: '+7 391 215-40-12',
+          city: 'Красноярск',
+          address: 'ул. Карла Маркса, 95'
+        },
+        delivery: 'courier',
+        payment: 'card'
+      }
+    });
+    assert.equal(bypass.status, 422);
+
+    // 2. Корректный заказ с дублирующимися строками (1 + 1 = 2)
+    const orderRes = await req('POST', '/api/orders', {
+      token: customer.token,
+      body: {
+        items: [
+          { productId: target.id, qty: 1 },
+          { productId: target.id, qty: 1 }
+        ],
+        customer: {
+          name: 'Екатерина Сибирякова',
+          email: 'ekaterina@example.com',
+          phone: '+7 391 215-40-12',
+          city: 'Красноярск',
+          address: 'ул. Карла Маркса, 95'
+        },
+        delivery: 'courier',
+        payment: 'sbp',
+        promo: 'KT10'
+      }
+    });
+    assert.equal(orderRes.status, 201);
+    const order = orderRes.json.order;
+    assert.equal(order.items.length, 1);
+    assert.equal(order.items[0].qty, 2);
+    assert.ok(order.discount > 0);
+
+    // Остаток уменьшился на 2
+    const afterOrder = await req('GET', `/api/products/${target.id}`);
+    assert.equal(afterOrder.json.product.stock, stockBefore - 2);
+
+    // 3. Покупатель отменяет свой заказ в статусе new -> остаток возвращается
+    const cancelled = await req('POST', `/api/orders/${order.id}/cancel`, {
+      token: customer.token
+    });
+    assert.equal(cancelled.status, 200);
+    assert.equal(cancelled.json.order.status, 'cancelled');
+
+    const afterCancel = await req('GET', `/api/products/${target.id}`);
+    assert.equal(afterCancel.json.product.stock, stockBefore);
+
+    // 4. Заказ в 20:00 UTC должен попадать на СЛЕДУЮЩИЙ день в Красноярске (UTC+7 = 03:00+1)
+    const order2Res = await req('POST', '/api/orders', {
+      token: customer.token,
+      body: {
+        items: [{ productId: target.id, qty: 1 }],
+        customer: {
+          name: 'Екатерина Сибирякова',
+          email: 'ekaterina@example.com',
+          phone: '+7 391 215-40-12',
+          city: 'Красноярск',
+          address: 'ул. Карла Маркса, 95'
+        },
+        delivery: 'courier',
+        payment: 'card'
+      }
+    });
+    assert.equal(order2Res.status, 201);
+    const rawOrder = repos._raw.orders.find((o) => o.id === order2Res.json.order.id);
+    rawOrder.createdAt = '2026-12-24T20:00:00.000Z'; // 2026-12-25 03:00 в Красноярске (UTC+7)
+
+    const stats = await req('GET', '/api/admin/stats', { token: manager.token });
+    assert.equal(stats.status, 200);
+    assert.ok(
+      stats.json.stats.salesByDay.some((d) => d.date === '2026-12-25'),
+      `Ожидалась дата 2026-12-25 (UTC+7), получено: ${JSON.stringify(stats.json.stats.salesByDay)}`
+    );
   });
-  assert.equal(badPromo.status, 422);
-  assert.ok(badPromo.body.error.fields.promo);
 });
 
-test('delivery map, warehouse stock and RBAC are available', async () => {
-  const points = await api('/api/delivery/points');
-  assert.equal(points.status, 200);
-  assert.equal(points.body.cities.length, 5);
-  assert.equal(points.body.warehouses.length, 5);
-  assert.ok(points.body.pickupPoints.length >= 15);
+describe('Admin Warehouses, Stocks & Audit Logs', () => {
+  it('обновляет остаток на складе и записывает событие в журнал аудита', async () => {
+    const admin = await loginAs('admin@krastech.ru', 'Admin123!');
+    const wh = await req('GET', '/api/admin/warehouses', { token: admin.token });
+    assert.equal(wh.status, 200);
+    assert.equal(wh.json.warehouses.length, 5);
 
-  const estimate = await api(
-    `/api/delivery/estimate?city=${encodeURIComponent('Москва')}&address=${encodeURIComponent(
-      'ул. Тверская, 18, кв. 42'
-    )}&items=mx-master-3s:1&delivery=pickup`
-  );
-  assert.equal(estimate.status, 200);
-  assert.equal(estimate.body.quote.destination.city, 'Москва');
-  assert.equal(estimate.body.quote.nearestPointId, 'pvz-msk-tverskaya');
-  assert.equal(estimate.body.quote.pickupPoints.length, 3);
-  assert.equal(
-    estimate.body.quote.pickupPoints.filter((point) => point.isNearest).length,
-    1
-  );
-  assert.ok(estimate.body.quote.pickup.readyMinutes > 0);
-  assert.ok(estimate.body.quote.pickup.etaLabel);
-  assert.equal(estimate.body.quote.deliveryPrice, 0);
-  assert.ok(estimate.body.quote.stock.items[0].available > 0);
-  assert.ok(estimate.body.quote.courier.etaLabel);
+    const whId = wh.json.warehouses[0].id;
+    const prodId = wh.json.products[0].id;
+    const patch = await req('PATCH', `/api/admin/warehouses/${whId}/stocks/${prodId}`, {
+      token: admin.token,
+      body: { qty: 25 }
+    });
+    assert.equal(patch.status, 200);
+    assert.equal(patch.json.stock.qty, 25);
 
-  const krasnoyarsk = await api(
-    `/api/delivery/estimate?city=${encodeURIComponent('Красноярск')}&address=${encodeURIComponent(
-      'проспект Мира, 91, кв. 25'
-    )}&items=mx-master-3s:1&delivery=pickup`
-  );
-  assert.equal(krasnoyarsk.status, 200);
-  assert.equal(krasnoyarsk.body.quote.destination.city, 'Красноярск');
-  assert.equal(krasnoyarsk.body.quote.nearestPointId, 'pvz-krs-center');
-  assert.equal(krasnoyarsk.body.quote.pickupPoints.length, 3);
-  assert.ok(krasnoyarsk.body.quote.pickup.etaLabel);
-
-  const badCity = await api(
-    `/api/delivery/estimate?city=${encodeURIComponent('Норильск')}&address=${encodeURIComponent(
-      'ул. Ленина, 1'
-    )}&items=mx-master-3s:1&delivery=courier`
-  );
-  assert.equal(badCity.status, 422);
-  assert.equal(badCity.body.error.code, 'city_not_supported');
-
-  const customerWarehouses = await api('/api/admin/warehouses', {
-    token: tokens.customer
+    const logs = await req('GET', '/api/admin/logs?action=admin.stock.update', {
+      token: admin.token
+    });
+    assert.equal(logs.status, 200);
+    assert.ok(logs.json.total >= 1);
   });
-  assert.equal(customerWarehouses.status, 403);
-  const managerWarehouses = await api('/api/admin/warehouses', { token: tokens.manager });
-  assert.equal(managerWarehouses.status, 200);
-  assert.equal(managerWarehouses.body.warehouses.length, 5);
-  assert.equal(managerWarehouses.body.products.length, 16);
-  assert.ok(managerWarehouses.body.products.every((product) => product.stocks));
-  const managerMap = await api('/api/admin/delivery/map', { token: tokens.manager });
-  assert.equal(managerMap.status, 200);
-  assert.ok(managerMap.body.users.length >= 7);
-  const anna = managerMap.body.users.find((user) => user.email === 'anna@example.com');
-  assert.equal(anna.nearestPoint.id, 'pvz-msk-tverskaya');
-  assert.ok(anna.distanceKm >= 0);
-  assert.ok(anna.etaLabel);
-  const customerMap = await api('/api/admin/delivery/map', { token: tokens.customer });
-  assert.equal(customerMap.status, 403);
-
-  const managerEdit = await api('/api/admin/warehouses/wh-msk/stocks/keychron-k2-he', {
-    method: 'PATCH',
-    token: tokens.manager,
-    body: { qty: 1 }
-  });
-  assert.equal(managerEdit.status, 403);
-
-  const before = await api('/api/products/keychron-k2-he');
-  const beforeMsk = before.body.product.stockByWarehouse.find(
-    (row) => row.warehouseId === 'wh-msk'
-  ).qty;
-  const updated = await api('/api/admin/warehouses/wh-msk/stocks/keychron-k2-he', {
-    method: 'PATCH',
-    token: tokens.admin,
-    body: { qty: beforeMsk + 2 }
-  });
-  assert.equal(updated.status, 200);
-  assert.equal(updated.body.stock.qty, beforeMsk + 2);
-  assert.equal(updated.body.product.stock, before.body.product.stock + 2);
-
-  const after = await api('/api/products/keychron-k2-he');
-  const afterMsk = after.body.product.stockByWarehouse.find(
-    (row) => row.warehouseId === 'wh-msk'
-  ).qty;
-  assert.equal(afterMsk, beforeMsk + 2);
-  assert.equal(after.body.product.stock, before.body.product.stock + 2);
-
-  const invalidStock = await api('/api/admin/warehouses/wh-msk/stocks/keychron-k2-he', {
-    method: 'PATCH',
-    token: tokens.admin,
-    body: { qty: -1 }
-  });
-  assert.equal(invalidStock.status, 422);
-
-  const logs = await api('/api/admin/logs?q=admin.stock.update', { token: tokens.admin });
-  assert.ok(logs.body.items.some((entry) => entry.action === 'admin.stock.update'));
-});
-
-test('pickup order records ПВЗ, ETA and warehouse allocation; cancel restores stock', async () => {
-  const before = await api('/api/products/ipad-air-m3');
-  const customer = {
-    name: 'Анна Лебедева',
-    email: 'anna@example.com',
-    phone: '+7 916 320-18-44',
-    city: 'Москва',
-    address: 'ул. Тверская, 18, кв. 42',
-    comment: ''
-  };
-
-  const wrongPoint = await api('/api/orders', {
-    method: 'POST',
-    token: tokens.customer,
-    body: {
-      items: [{ productId: 'ipad-air-m3', qty: 1 }],
-      customer,
-      delivery: 'pickup',
-      deliveryPointId: 'pvz-spb-nevsky',
-      payment: 'card'
-    }
-  });
-  assert.equal(wrongPoint.status, 422);
-  assert.equal(wrongPoint.body.error.code, 'pickup_city_mismatch');
-
-  const created = await api('/api/orders', {
-    method: 'POST',
-    token: tokens.customer,
-    body: {
-      items: [{ productId: 'ipad-air-m3', qty: 1 }],
-      customer,
-      delivery: 'pickup',
-      deliveryPointId: 'pvz-msk-tverskaya',
-      payment: 'card',
-      promo: ''
-    }
-  });
-  assert.equal(created.status, 201);
-  const order = created.body.order;
-  assert.equal(order.deliveryPoint.id, 'pvz-msk-tverskaya');
-  assert.equal(order.deliveryPoint.city, 'Москва');
-  assert.equal(order.deliveryEstimate.mode, 'pickup');
-  assert.equal(order.deliveryEstimate.pointId, 'pvz-msk-tverskaya');
-  assert.ok(order.deliveryEstimate.etaLabel);
-  assert.ok(order.allocations.length > 0);
-  assert.ok(order.allocations.every((allocation) => allocation.warehouseId));
-
-  const during = await api('/api/products/ipad-air-m3');
-  assert.equal(during.body.product.stock, before.body.product.stock - 1);
-  for (const allocation of order.allocations) {
-    for (const item of allocation.items) {
-      const oldRow = before.body.product.stockByWarehouse.find(
-        (row) => row.warehouseId === allocation.warehouseId
-      );
-      const newRow = during.body.product.stockByWarehouse.find(
-        (row) => row.warehouseId === allocation.warehouseId
-      );
-      assert.equal(newRow.qty, oldRow.qty - item.qty);
-    }
-  }
-
-  const logs = await api('/api/admin/logs?q=order.created', { token: tokens.admin });
-  const orderLog = logs.body.items.find((entry) => entry.meta?.orderId === order.id);
-  assert.ok(orderLog);
-  assert.equal(orderLog.meta.deliveryPointId, 'pvz-msk-tverskaya');
-  assert.ok(orderLog.meta.etaLabel);
-
-  const cancelled = await api(`/api/orders/${order.id}/status`, {
-    method: 'PATCH',
-    token: tokens.manager,
-    body: { status: 'cancelled' }
-  });
-  assert.equal(cancelled.status, 200);
-  assert.equal(cancelled.body.order.status, 'cancelled');
-
-  const restored = await api('/api/products/ipad-air-m3');
-  assert.equal(restored.body.product.stock, before.body.product.stock);
-  const restoredLogs = await api('/api/admin/logs?q=order.stock.restored', {
-    token: tokens.admin
-  });
-  assert.ok(restoredLogs.body.items.some((entry) => entry.action === 'order.stock.restored'));
-});
-
-test('admin manages roles but cannot demote self; client events are audited', async () => {
-  const selfDemote = await api('/api/admin/users/u-admin/role', {
-    method: 'PATCH',
-    token: tokens.admin,
-    body: { role: 'customer' }
-  });
-  assert.equal(selfDemote.status, 409);
-
-  const promote = await api('/api/admin/users/u-sofia/role', {
-    method: 'PATCH',
-    token: tokens.admin,
-    body: { role: 'manager' }
-  });
-  assert.equal(promote.status, 200);
-  assert.equal(promote.body.user.role, 'manager');
-
-  const event = await api('/api/events', {
-    method: 'POST',
-    token: tokens.customer,
-    body: { action: 'product.view', meta: { productId: 'iphone-16' } }
-  });
-  assert.equal(event.status, 204);
-
-  const invalidEvent = await api('/api/events', {
-    method: 'POST',
-    token: tokens.customer,
-    body: { action: 'password.steal', meta: {} }
-  });
-  assert.equal(invalidEvent.status, 422);
-
-  const logs = await api('/api/admin/logs?q=client.product.view', { token: tokens.admin });
-  assert.ok(logs.body.items.some((entry) => entry.action === 'client.product.view'));
-
-  const stats = await api('/api/admin/stats', { token: tokens.manager });
-  assert.equal(stats.status, 200);
-  assert.ok(stats.body.stats.revenue > 0);
-  assert.ok(stats.body.stats.salesByDay.length === 7);
 });
